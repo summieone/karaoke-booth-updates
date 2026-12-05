@@ -55,7 +55,7 @@
 </style>
 </head>
 <body>
-<div id="buildtag">build 2026-11-25-K pywebview</div>
+<div id="buildtag">build 2026-12-05-A pywebview</div>
 <script>
   /* Self-calibrating fullscreen: report THIS window's title-bar height to the
      positioner script via the window title, so it can shift the window up by
@@ -206,14 +206,193 @@ const _priorityQueue = [];        // visible-now queue (jumps ahead of pre-warm)
 let _activeFetches = 0;
 const MAX_CONCURRENT = 4;
 
+// 2026-12-05-A: BROKEN-ART RECOVERY. Room 1 showed blank tiles twice (3 + 4
+// Dec) because its songs folder changed. The art URLs saved in localStorage
+// still pointed at /api/artwork/<file> in the OLD folder, so every one 404'd,
+// and a tile with a cached URL never looked anything up again. Now: we keep
+// the song behind each key, and any art image that fails to load sends that
+// song back through the online lookup (local index skipped for that key).
+const _artSongs = {};        // artKey -> song (so a failed image can be re-looked-up)
+const _artLocalBad = {};     // artKey -> true once its local file has failed
+let _artErrorCount = 0;      // reported to the hub in the heartbeat
+
+function _artImageFailed(src) {
+  if (!src) return;
+  let path = src;
+  try { path = new URL(src, location.href).pathname; } catch (e) {}
+  if (path.indexOf('/api/artwork/') !== 0 && path.indexOf('/api/art-img/') !== 0) return;
+  Object.keys(_artCache).forEach(k => {
+    const cur = _artCache[k];
+    if (!cur) return;
+    let curPath = cur;
+    try { curPath = new URL(cur, location.href).pathname; } catch (e) {}
+    if (curPath !== path) return;
+    _artErrorCount++;
+    const song = _artSongs[k];
+    // Second failure for the same song (the online copy is broken too), or
+    // no song to look up: settle on the gradient tile. Never loops.
+    if (_artLocalBad[k] || !song) { _artCache[k] = ''; _notifyArt(k); return; }
+    _artLocalBad[k] = true;
+    delete _artCache[k];
+    _queueArtFetch(song, true);
+  });
+  _persistArtCache();
+}
+// 'error' does not bubble, so listen in the capture phase - one listener
+// covers every <img> on the page without touching each tile component.
+document.addEventListener('error', e => {
+  const t = e.target;
+  if (t && t.tagName === 'IMG') _artImageFailed(t.currentSrc || t.src);
+}, true);
+
+// Drop saved local-art URLs the current folder can no longer serve - stops
+// the 404 storm before it starts when the songs folder has changed.
+function _purgeStaleLocalArt() {
+  const have = new Set(Object.values(_artworkIndex || {}).map(n => '/api/artwork/' + encodeURIComponent(n)));
+  let dropped = 0;
+  Object.keys(_artCache).forEach(k => {
+    const cur = _artCache[k];
+    if (typeof cur === 'string' && cur.indexOf('/api/artwork/') === 0 && !have.has(cur)) {
+      delete _artCache[k]; dropped++;
+    }
+  });
+  if (dropped) { _persistArtCache(); console.log('🖼️ dropped ' + dropped + ' saved art links the songs folder no longer has'); }
+  return dropped;
+}
+
+// ============================================================
+// SONGS-FOLDER HEALTH + SELF-FIX (2026-12-05-A)
+// A booth pointed at a folder with no _artwork (Room 1, 3-4 Dec: D:\Karaoke,
+// a copy without art, instead of C:\Users\Admin\Music) shows blank tiles and
+// the only fix used to be Notepad on a touch-only PC. Now, once per page load:
+// if the current folder has no local artwork, look in the usual places for a
+// folder that has songs AND an _artwork folder, switch to it, and reload.
+// After the reload we check the library did not shrink badly; if it did, we
+// switch back and never try that folder again. Everything goes to the hub in
+// the heartbeat (`library`), so a wrong folder is visible from the bar.
+// Only uses server endpoints every booth already has (/api/browse-folders,
+// /api/config) - no Python change, ships by auto-update.
+// ============================================================
+const _folderHealth = { songsFolder: '', localSongs: 0, artIndex: 0, fix: null };
+const FOLDER_FIX_KEY = 'boothV2FolderFix';          // {from,to,prevCount,ts,state}
+const FOLDER_FIX_BLOCK_KEY = 'boothV2FolderFixBlocked'; // [folders never to switch to again]
+const FOLDER_MANUAL_KEY = 'boothV2FolderManual';    // folder staff picked by hand: never auto-switch away from it
+
+function _baseName(p) { return String(p || '').replace(/[\\/]+$/, '').split(/[\\/]/).pop().toLowerCase(); }
+function _samePath(a, b) { return String(a || '').replace(/[\\/]+$/, '').toLowerCase() === String(b || '').replace(/[\\/]+$/, '').toLowerCase(); }
+
+async function _browse(path) {
+  try {
+    const r = await fetch('/api/browse-folders' + (path ? '?path=' + encodeURIComponent(path) : ''));
+    return await r.json();
+  } catch (e) { return { folders: [], error: String(e) }; }
+}
+async function _getSongsFolder() {
+  try { const c = await (await fetch('/api/config')).json(); return c.songsFolder || ''; } catch (e) { return ''; }
+}
+async function _setSongsFolder(path) {
+  try {
+    const r = await fetch('/api/config', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+                                           body: JSON.stringify({ songsFolder: path }) });
+    const d = await r.json();
+    return !!(d && d.ok);
+  } catch (e) { return false; }
+}
+// What a folder holds, from one browse call: audio files at its top level and
+// whether it has an _artwork folder (browse-folders lists _artwork; it hides
+// _categories/_thumbs/_auto).
+async function _folderInfo(path) {
+  const b = await _browse(path);
+  const subs = b.folders || [];
+  return { path, audio: b.audioFiles || 0, hasArt: subs.some(f => _baseName(f) === '_artwork'),
+           subs: subs.filter(f => !_baseName(f).startsWith('_')), error: b.error || null };
+}
+
+// Look in the usual places, at most ~40 folder reads. Returns the best
+// folder with songs + _artwork, or null.
+async function _findArtFolder(current) {
+  let blocked = [];
+  try { blocked = JSON.parse(localStorage.getItem(FOLDER_FIX_BLOCK_KEY) || '[]'); } catch (e) {}
+  const seen = new Set();
+  const cands = [];
+  const add = p => { const key = String(p || '').toLowerCase(); if (p && !seen.has(key)) { seen.add(key); cands.push(p); } };
+  const parent = String(current || '').replace(/[\\/]+$/, '').replace(/[\\/][^\\/]*$/, '');
+  if (parent && !_samePath(parent, current)) add(parent);
+  const drives = (await _browse('')).folders || [];
+  for (const d of drives) {
+    const root = d.replace(/[\\/]+$/, '');
+    if (/^c:$/i.test(root)) {
+      const users = (await _browse(root + '\\Users')).folders || [];
+      users.filter(u => !/\\(public|default|default user|all users)$/i.test(u))
+           .forEach(u => { add(u + '\\Music'); add(u + '\\Music\\Karaoke'); add(u + '\\Desktop\\Karaoke'); });
+    }
+    add(root + '\\Karaoke'); add(root + '\\Music'); add(root + '\\');
+  }
+  let best = null, reads = 0;
+  for (const p of cands) {
+    if (reads++ > 40) break;
+    if (_samePath(p, current) || blocked.some(b => _samePath(b, p))) continue;
+    const info = await _folderInfo(p);
+    if (info.error) continue;
+    // scan_songs() reads only the folder's top level, so the candidate must
+    // have songs there AND an _artwork folder. The shrink check after the
+    // reload still catches a wrong pick.
+    if (info.hasArt && info.audio > 0 && (!best || info.audio > best.audio)) best = info;
+  }
+  return best;
+}
+
+async function _checkSongsFolder(songs, idx) {
+  const current = await _getSongsFolder();
+  const localSongs = (songs || []).filter(s => s && s.filename && !s.ytId).length;
+  const artIndex = Object.keys(idx || {}).length;
+  Object.assign(_folderHealth, { songsFolder: current, localSongs, artIndex });
+
+  let fix = null;
+  try { fix = JSON.parse(localStorage.getItem(FOLDER_FIX_KEY) || 'null'); } catch (e) {}
+
+  // Just switched? Confirm it was an improvement, or put it back.
+  if (fix && fix.state === 'pending' && _samePath(fix.to, current)) {
+    if (localSongs < fix.prevCount * 0.5) {
+      let blocked = [];
+      try { blocked = JSON.parse(localStorage.getItem(FOLDER_FIX_BLOCK_KEY) || '[]'); } catch (e) {}
+      blocked.push(fix.to);
+      localStorage.setItem(FOLDER_FIX_BLOCK_KEY, JSON.stringify(blocked));
+      fix.state = 'reverted'; fix.newCount = localSongs;
+      localStorage.setItem(FOLDER_FIX_KEY, JSON.stringify(fix));
+      console.warn('📁 folder self-fix: ' + fix.to + ' had only ' + localSongs + ' songs (was ' + fix.prevCount + ') - switching back');
+      if (await _setSongsFolder(fix.from)) { location.reload(); return; }
+    } else {
+      fix.state = 'done'; fix.newCount = localSongs;
+      localStorage.setItem(FOLDER_FIX_KEY, JSON.stringify(fix));
+      console.log('📁 folder self-fix kept: ' + fix.from + ' -> ' + fix.to);
+    }
+  }
+  _folderHealth.fix = fix;
+
+  if (artIndex > 0) return;                         // local art is fine
+  if (sessionStorage.getItem('bvFolderFixTried')) return;   // once per page load
+  // Staff chose this folder in the picker (which showed "no artwork"): respect
+  // it. Tiles still get online art from the broken-art fallback.
+  if (_samePath(localStorage.getItem(FOLDER_MANUAL_KEY), current)) return;
+  sessionStorage.setItem('bvFolderFixTried', '1');
+  const best = await _findArtFolder(current);
+  if (!best) { console.log('📁 no local artwork in ' + current + ', and no better folder found'); return; }
+  console.warn('📁 folder self-fix: ' + current + ' has no artwork - switching to ' + best.path);
+  const next = { from: current, to: best.path, prevCount: localSongs, ts: Date.now(), state: 'pending' };
+  localStorage.setItem(FOLDER_FIX_KEY, JSON.stringify(next));
+  if (await _setSongsFolder(best.path)) location.reload();
+}
+
 function _queueArtFetch(song, priority) {
   const k = artKey(song);
   if (!k) return;
+  _artSongs[k] = song;
   if (_artCache[k] !== undefined) return;
   _artCache[k] = null;
 
   // Local artwork file? Use it instantly.
-  if (song.filename && _artworkIndex[song.filename]) {
+  if (song.filename && _artworkIndex[song.filename] && !_artLocalBad[k]) {
     _artCache[k] = '/api/artwork/' + encodeURIComponent(_artworkIndex[song.filename]);
     _notifyArt(k);
     return;
@@ -261,6 +440,7 @@ function getArt(song) {
   if (!song) return null;
   const k = artKey(song);
   if (!k) return null;
+  if (_artSongs[k] !== song) _artSongs[k] = song;
   if (_artCache[k] !== undefined) return _artCache[k] || null;
   // Anything reaching here is being requested for display — give it priority
   // over the bulk pre-warm so the user doesn't wait behind hundreds of others.
@@ -596,6 +776,9 @@ function useLibrary(reloadKey) {
     ]).then(async ([songs, cats, idx]) => {
       trackTiming('libLoad', performance.now() - _libT0);
       _artworkIndex = idx || {};
+      _purgeStaleLocalArt();
+      // Off the critical path: never delays first paint.
+      setTimeout(() => { _checkSongsFolder(songs, idx).catch(e => console.warn('📁 folder check failed', e)); }, 3000);
       const yt = await loadYtLibrary(cats || []);
       const ytAll = [];
       Object.values(yt.itemsByCat).forEach(arr => ytAll.push(...arr));
@@ -1624,6 +1807,14 @@ function App() {
         perf:          analyticsPerfSummary(),
         // 2026-11-25-K: PC health from the booth-health agent (null if not installed).
         health:        boothHealthForHeartbeat(),
+        // 2026-12-05-A: which songs folder this booth reads, how many local
+        // songs and local artworks it found, broken art images seen, and any
+        // folder self-fix. Lets the hub (and Darren, remotely) spot a booth on
+        // the wrong folder before the blank tiles are noticed in a room.
+        library:       { songsFolder: _folderHealth.songsFolder, localSongs: _folderHealth.localSongs,
+                         artIndex: _folderHealth.artIndex, artErrors: _artErrorCount,
+                         fix: _folderHealth.fix ? { from: _folderHealth.fix.from, to: _folderHealth.fix.to,
+                                                    state: _folderHealth.fix.state, ts: _folderHealth.fix.ts } : null },
         ts:            Date.now(),
         boothVersion:  'v2',
       };
@@ -3297,6 +3488,7 @@ function AdminPanel({ lib, timer, onClose, showCdg, onToggleShowCdg,
   // Tabbed layout matching v1 (General / Setup / Database).
   const [adminTab, setAdminTab] = React.useState('general');
   const [songsFolder, setSongsFolder] = React.useState('…');
+  const [pickFolder, setPickFolder] = React.useState(false);
   const [artResult, setArtResult] = React.useState(null);
 
   React.useEffect(() => {
@@ -4000,6 +4192,7 @@ function AdminPanel({ lib, timer, onClose, showCdg, onToggleShowCdg,
             📁 {songsFolder}
           </div>
           <div style={{ display: 'flex', gap: 8 }}>
+            <AdminBtn kind="primary" onClick={() => setPickFolder(true)}>📁 Change songs folder</AdminBtn>
             <AdminBtn onClick={regenArt}>Regenerate artwork</AdminBtn>
             <span style={{ fontSize: 11, color: sub, alignSelf: 'center' }}>{artResult || ''}</span>
           </div>
@@ -4012,6 +4205,8 @@ function AdminPanel({ lib, timer, onClose, showCdg, onToggleShowCdg,
           v2 admin · settings sync with the classic booth via shared localStorage.
         </div>
       </div>
+
+      {pickFolder && <SongsFolderPicker current={songsFolder} onClose={() => setPickFolder(false)}/>}
 
       {/* Virtual keyboard — pops up when any admin text input has focus.
           Pinned to the bottom of the overlay so it doesn't shift content. */}
@@ -4409,6 +4604,100 @@ function SoftwareUpdateCard() {
         )}
       </div>
     </Section>
+  );
+}
+
+// 2026-12-05-A: TOUCH SONGS-FOLDER PICKER. Before this the v2 admin could only
+// SHOW the folder; changing it meant Notepad on a keyboard-less touch booth.
+// Tap a drive, tap folders, see what each holds (songs at the top level +
+// whether it has artwork), then "Use this folder". Already behind the admin
+// PIN. Uses /api/browse-folders + POST /api/config, which every booth server
+// already has.
+function SongsFolderPicker({ current, onClose }) {
+  const [path, setPath] = React.useState('');
+  const [data, setData] = React.useState(null);
+  const [busy, setBusy] = React.useState(false);
+  const [msg, setMsg] = React.useState('');
+  React.useEffect(() => {
+    // Open one level above the current folder so its neighbours are visible.
+    const cur = String(current || '').replace(/[\\/]+$/, '');
+    const up = cur.replace(/[\\/][^\\/]*$/, '');
+    setPath(!up || up === cur ? '' : (/^[a-z]:$/i.test(up) ? up + '\\' : up));
+  }, []);
+  React.useEffect(() => {
+    let live = true;
+    setData(null);
+    _browse(path).then(d => { if (live) setData(d); });
+    return () => { live = false; };
+  }, [path]);
+  const folders = (data && data.folders) || [];
+  const hasArt = folders.some(f => _baseName(f) === '_artwork');
+  const shown = folders.filter(f => !_baseName(f).startsWith('_'));
+  const isDrives = !path;
+  const isCurrent = _samePath(path, current);
+  async function useIt() {
+    setBusy(true); setMsg('');
+    if (await _setSongsFolder(path)) {
+      // A deliberate choice clears any automatic one, so it is not undone.
+      try { localStorage.removeItem(FOLDER_FIX_KEY); localStorage.setItem(FOLDER_MANUAL_KEY, path);
+            sessionStorage.setItem('bvFolderFixTried', '1'); } catch (e) {}
+      setMsg('Saved. Reloading the songs…');
+      setTimeout(() => location.reload(), 800);
+    } else {
+      setBusy(false); setMsg('Could not use that folder.');
+    }
+  }
+  const row = { display: 'flex', alignItems: 'center', gap: 10, width: '100%', textAlign: 'left',
+                padding: '14px 16px', marginBottom: 6, borderRadius: 10, fontSize: 16, fontWeight: 600,
+                background: 'rgba(255,255,255,0.05)', color: 'white',
+                border: '1px solid rgba(255,255,255,0.12)', cursor: 'pointer' };
+  return (
+    // stopPropagation: the picker sits inside the admin backdrop, whose onClick
+    // closes admin - without this the first tap in here closed everything.
+    <div onClick={e => e.stopPropagation()}
+         style={{ position: 'fixed', inset: 0, zIndex: 9000, background: 'rgba(0,0,0,0.85)',
+                  display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+      <div style={{ width: 'min(720px, 94vw)', maxHeight: '88vh', display: 'flex', flexDirection: 'column',
+                    background: '#111827', border: '1px solid rgba(255,255,255,0.15)', borderRadius: 14, padding: 18 }}>
+        <div style={{ fontSize: 18, fontWeight: 800, color: 'white', marginBottom: 4 }}>Choose the songs folder</div>
+        <div style={{ fontSize: 12, color: '#94a3b8', marginBottom: 10 }}>Now using: {current || '(unknown)'}</div>
+        <div style={{ fontSize: 14, color: '#fbbf24', fontFamily: 'ui-monospace, monospace', marginBottom: 6,
+                      wordBreak: 'break-all' }}>{isDrives ? 'Drives' : path}</div>
+        {!isDrives && data && !data.error && (
+          <div style={{ fontSize: 14, color: 'white', marginBottom: 10 }}>
+            🎵 {data.audioFiles || 0} songs in this folder · {hasArt ? '🖼️ has artwork ✅' : '🖼️ no artwork ❌'}
+            {isCurrent && <span style={{ color: '#86efac' }}> · in use now</span>}
+          </div>
+        )}
+        {data && data.error && <div style={{ color: '#fca5a5', marginBottom: 10 }}>{data.error}</div>}
+        <div style={{ flex: 1, overflowY: 'auto', minHeight: 120 }}>
+          {!isDrives && (
+            <button style={row} onClick={() => {
+              // A drive root goes back to the drive list. (The server's parent
+              // of "D:\" is "D:", which Windows reads as D's working folder.)
+              const p = data && data.parent;
+              setPath(/^[a-z]:[\\/]?$/i.test(path) || !p ? '' : (/^[a-z]:$/i.test(p) ? p + '\\' : p));
+            }}>⬆️ Up</button>
+          )}
+          {!data && <div style={{ color: '#94a3b8', padding: 12 }}>Loading…</div>}
+          {shown.map(f => (
+            <button key={f} style={row} onClick={() => setPath(f)}>
+              {isDrives ? '💽' : '📁'} {isDrives ? f : f.replace(/^.*[\\/]/, '')}
+            </button>
+          ))}
+          {data && !shown.length && !isDrives && <div style={{ color: '#94a3b8', padding: 12 }}>No folders inside.</div>}
+        </div>
+        {msg && <div style={{ color: '#fbbf24', margin: '10px 0 0' }}>{msg}</div>}
+        <div style={{ display: 'flex', gap: 10, marginTop: 12 }}>
+          <button onClick={onClose} disabled={busy} style={{ ...row, marginBottom: 0, justifyContent: 'center', flex: 1 }}>Cancel</button>
+          <button onClick={useIt} disabled={busy || isDrives || !data || !!data.error || isCurrent || !(data.audioFiles > 0)}
+            style={{ ...row, marginBottom: 0, justifyContent: 'center', flex: 2, color: '#111',
+                     background: (busy || isDrives || !data || isCurrent || !(data && data.audioFiles > 0)) ? '#57534e' : '#fbbf24' }}>
+            Use this folder
+          </button>
+        </div>
+      </div>
+    </div>
   );
 }
 
