@@ -55,7 +55,7 @@
 </style>
 </head>
 <body>
-<div id="buildtag">build 2026-12-07-A pywebview</div>
+<div id="buildtag">build 2026-12-14-A pywebview</div>
 <script>
   /* Self-calibrating fullscreen: report THIS window's title-bar height to the
      positioner script via the window title, so it can shift the window up by
@@ -1147,6 +1147,7 @@ const ANALYTICS_KEY = 'karaokeAnalyticsV1';
 const ANALYTICS_CAPS = { plays: 4000, adds: 4000, searches: 1500, supers: 1500 };
 const ANALYTICS_MODE_DAYS = 180; // keep ~6 months of per-day mode dwell
 let _analyticsHbAt = 0; // throttle: last time per-day buckets rode a heartbeat
+let _lastAudibleAt = 0; // DEC14: last heartbeat that found the player really playing
 // 2026-11-25-K: PC health (CPU temp/load, RAM, disk, uptime) written every 60s by
 // the booth-health agent (SYSTEM task) to booth-health.json in the booth folder.
 // Read every 30s by the heartbeat effect into this plain variable - never React
@@ -1795,6 +1796,19 @@ function App() {
     // here — opening it again would create a duplicate. Sync still flows to it
     // over BroadcastChannel.
   }
+  // DEC09: an EMPTY room (no session running, no welcome screen) is locked
+  // behind "Please see the bar". Before this, a room with no session was free
+  // to use - a group walked into the wrong room and just started singing.
+  // Staff get in with the PIN (Staff button / time pill); the hub's Start
+  // (welcome screen) or a started timer lifts it. Default ON; Admin can turn
+  // it off per booth (e.g. the home test PC).
+  const [lockWhenEmpty, setLockWhenEmpty] = React.useState(
+    () => localStorage.getItem('boothV2LockWhenEmpty') !== 'off'
+  );
+  function setLockWhenEmptySaved(on) {
+    setLockWhenEmpty(!!on);
+    localStorage.setItem('boothV2LockWhenEmpty', on ? 'on' : 'off');
+  }
   function cancelWelcome() {
     localStorage.removeItem('karaokeWelcomeShown');
     localStorage.removeItem('karaokeSingerName');
@@ -1852,6 +1866,17 @@ function App() {
   function openAdminGated() {
     requirePin(() => setAdminOpen(true));
   }
+  // DEC09: locked = lock on + no session started + no welcome screen up.
+  // An expired session is NOT "empty" (it has its own time's-up handling and
+  // the last song may still be finishing).
+  const roomLocked = lockWhenEmpty && !sess.active && !welcomeShown;
+  React.useEffect(() => {
+    if (!roomLocked) return;
+    // The room just closed: nothing keeps playing to an empty room.
+    try {if (playerRef.current) playerRef.current.stop();} catch (e) {}
+    setNowPlaying(null);
+    setQueue([]);
+  }, [roomLocked]);
   // Filtered view of the library — Browse/Swipe/Radio see only the
   // tracks the user wants to see.  YT items are always shown (no audio
   // type ambiguity for streaming).
@@ -2025,7 +2050,17 @@ function App() {
       const limit = mins * 60 * 1000;
       const remainingMs = Math.max(0, limit - elapsed);
       const sessionExpired = !!start && elapsed > limit;
-      const np = nowPlayingRef.current;
+      // DEC14: report a song only while it is really playing. nowPlaying is
+      // just the last song handed to the player - it stays set when the song
+      // failed to load (blocked video, missing file) or was paused, and after
+      // time's up nobody can clear it. The auto-fill reads currentSong as
+      // "still singing" and held the next booking's name (Room 1 + Studio,
+      // 12 Dec, no sound in either room). 20 s grace covers buffering gaps.
+      const npLoaded = nowPlayingRef.current;
+      let audible = false;
+      try {audible = !!(npLoaded && playerRef.current && !playerRef.current.paused);} catch (e) {}
+      if (audible) _lastAudibleAt = Date.now();
+      const np = npLoaded && (audible || Date.now() - _lastAudibleAt < 20000) ? npLoaded : null;
       // Per-day analytics buckets for the hub — throttled to ~30s (the hub
       // upserts idempotently, so it doesn't need them every 8s). Omitted on
       // off-beats to keep heartbeats small; the hub keeps the last set it saw.
@@ -2723,9 +2758,10 @@ function App() {
     debugStatus === 'ready' ? '● ' : '○ ',
     debugMsg || debugStatus
     ), /*#__PURE__*/
-    React.createElement(TimerPill, null), /*#__PURE__*/
+    React.createElement(TimerPill, { onTap: openAdminGated }), /*#__PURE__*/
     React.createElement("div", { style: { fontFamily: 'ui-monospace, monospace', fontSize: 12, color: '#9ca3af' } },
-    lib.songs.length.toLocaleString(), " local",
+
+    filteredLib.songs.length.toLocaleString(), " local",
     lib.yt && lib.yt.all.length > 0 && /*#__PURE__*/React.createElement("span", null, " \xB7 ", /*#__PURE__*/React.createElement("span", { style: { color: '#06b6d4' } }, lib.yt.all.length.toLocaleString(), " streaming")),
     ' · ', queue.length, " queued"
     ), /*#__PURE__*/
@@ -2764,11 +2800,15 @@ function App() {
       venueTagline: venueTagline, setVenueTagline: setVenueTagline,
       logoUrl: logoUrl, setLogoUrl: setLogoUrl,
       showWelcome: showWelcome,
+      lockWhenEmpty: lockWhenEmpty, setLockWhenEmpty: setLockWhenEmptySaved,
       reloadLibrary: reloadLibrary,
       screenMode: screenMode, setScreenModeSaved: setScreenModeSaved,
       openSecondScreen: openSecondScreenV2,
       closeSecondScreen: closeSecondScreen,
       grantSearches: grantSearches, searchBump: searchBump }),
+    roomLocked && !adminOpen && /*#__PURE__*/React.createElement(RoomLockScreen, { venueName: venueName,
+      venueTagline: venueTagline, logoSrc: logoBroken ? '' : logoSrc,
+      onStaff: openAdminGated }),
     welcomeShown && /*#__PURE__*/React.createElement(WelcomeOverlayTimed, {
       venueName: venueName, venueTagline: venueTagline, logoUrl: logoUrl,
       singerName: singerName,
@@ -2781,6 +2821,43 @@ function App() {
       onDismiss: () => setAddedToast(null) }),
     lockToast && /*#__PURE__*/React.createElement(LockToast, { onDismiss: () => setLockToast(false) })
     )
+    ));
+
+}
+
+// ============================================================
+// DEC09: EMPTY-ROOM LOCK SCREEN — covers the whole booth when no session is
+// running. Customers see "Please see the bar"; staff tap the small Staff
+// button (PIN -> Admin). zIndex 150: above the app, under the PIN pad (200)
+// and the welcome screen (250). Not rendered while Admin is open.
+// ============================================================
+function RoomLockScreen({ venueName, venueTagline, logoSrc, onStaff }) {
+  const [logoOk, setLogoOk] = React.useState(true);
+  return (/*#__PURE__*/
+    React.createElement("div", { "data-testid": "room-lock", style: {
+        position: 'absolute', inset: 0, zIndex: 150,
+        display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center',
+        gap: 18, textAlign: 'center', padding: 32,
+        background: 'radial-gradient(ellipse at center, #1a1030 0%, #07060d 75%)',
+        color: 'white', userSelect: 'none'
+      } },
+    logoSrc && logoOk && /*#__PURE__*/React.createElement("img", { src: logoSrc, alt: "", onError: () => setLogoOk(false),
+      style: { maxHeight: 120, maxWidth: 320, objectFit: 'contain', marginBottom: 8 } }), /*#__PURE__*/
+    React.createElement("div", { style: { fontSize: 22, fontWeight: 700, color: '#c4b5fd', letterSpacing: 1 } },
+    venueName || ''
+    ), /*#__PURE__*/
+    React.createElement("div", { style: { fontSize: 64, lineHeight: 1 } }, "\uD83C\uDFA4"), /*#__PURE__*/
+    React.createElement("div", { style: { fontSize: 56, fontWeight: 900, letterSpacing: 1 } }, "Please see the bar"), /*#__PURE__*/
+    React.createElement("div", { style: { fontSize: 24, color: '#d1d5db', maxWidth: 720 } }, "This room is not open yet. Staff will start your session."
+
+    ),
+    venueTagline && /*#__PURE__*/React.createElement("div", { style: { fontSize: 14, color: '#9ca3af', marginTop: 6 } }, venueTagline), /*#__PURE__*/
+    React.createElement("button", { "data-testid": "room-lock-staff", onClick: () => onStaff && onStaff(), style: {
+        position: 'absolute', right: 18, bottom: 18,
+        padding: '10px 16px', borderRadius: 10,
+        background: 'rgba(255,255,255,0.06)', border: '1px solid rgba(255,255,255,0.15)',
+        color: '#9ca3af', fontSize: 14, cursor: 'pointer'
+      } }, "\uD83D\uDD12 Staff")
     ));
 
 }
@@ -2877,8 +2954,9 @@ function AddedToast({ song, position, onDismiss }) {
 // ============================================================
 // TIMER PILL — lives in the top bar
 // ============================================================
-function TimerPill() {
+function TimerPill({ onTap }) {
   // DEC06: subscribes to the 1 s tick itself, so only this pill re-renders.
+  // DEC09: tapping it opens the PIN pad -> Admin (onTap), for staff.
   const timer = useSessionTimer();
   const t = useTr();
   let border, color, bg, label, icon;
@@ -2896,11 +2974,13 @@ function TimerPill() {
     label = timer.label;icon = '▶';
   }
   return (/*#__PURE__*/
-    React.createElement("div", { style: {
+    React.createElement("div", { "data-testid": "timer-pill", role: onTap ? 'button' : undefined,
+      title: onTap ? 'Staff: tap for Admin (PIN)' : undefined,
+      onClick: onTap ? () => onTap() : undefined, style: {
         display: 'inline-flex', alignItems: 'center', gap: 6,
         padding: '4px 10px', borderRadius: 8, border: `1.5px solid ${border}`,
         background: bg, fontFamily: 'ui-monospace, monospace', fontSize: 12, fontWeight: 800,
-        color, letterSpacing: 1,
+        color, letterSpacing: 1, cursor: onTap ? 'pointer' : undefined,
         boxShadow: `0 0 8px ${border}44`
       } }, /*#__PURE__*/
     React.createElement("span", { style: { fontSize: 10, opacity: 0.85 } }, icon),
@@ -3761,6 +3841,7 @@ function PinDialog({ onCancel, onSuccess }) {
 function AdminPanel({ lib, onClose, showCdg, onToggleShowCdg,
   venueName, setVenueName, venueTagline, setVenueTagline,
   logoUrl, setLogoUrl, showWelcome, reloadLibrary,
+  lockWhenEmpty, setLockWhenEmpty,
   screenMode, setScreenModeSaved,
   openSecondScreen, closeSecondScreen,
   grantSearches, searchBump }) {
@@ -4156,6 +4237,20 @@ function AdminPanel({ lib, onClose, showCdg, onToggleShowCdg,
     timer.active && /*#__PURE__*/React.createElement(AdminBtn, { kind: "danger", onClick: stopSession }, "Stop")
     ),
 
+    setLockWhenEmpty && /*#__PURE__*/
+    React.createElement("div", { style: { display: 'flex', alignItems: 'center', gap: 10, marginTop: 12, flexWrap: 'wrap' } }, /*#__PURE__*/
+    React.createElement(AdminBtn, { kind: lockWhenEmpty ? 'primary' : undefined,
+      onClick: () => setLockWhenEmpty(!lockWhenEmpty) }, /*#__PURE__*/
+    React.createElement("span", { "data-testid": "lock-empty-toggle" }, "Lock screen when no session: ", lockWhenEmpty ? 'ON' : 'OFF')
+    ), /*#__PURE__*/
+    React.createElement("span", { style: { color: sub, fontSize: 12 } },
+    lockWhenEmpty ?
+    'Empty room shows "Please see the bar" until a session starts.' :
+    'Anyone can use this booth without a session (test PCs only).'
+    )
+    ),
+
+
 
     !timer.active && showWelcome && /*#__PURE__*/
     React.createElement("div", { style: { marginTop: 12, padding: 12, borderRadius: 8,
@@ -4421,7 +4516,15 @@ function AdminPanel({ lib, onClose, showCdg, onToggleShowCdg,
     React.createElement("label", { style: { display: 'flex', flexDirection: 'column', gap: 4 } }, /*#__PURE__*/
     React.createElement("span", { style: { fontSize: 10, color: sub, letterSpacing: 1, textTransform: 'uppercase' } }, "Room display name"), /*#__PURE__*/
     React.createElement("input", { value: roomName, placeholder: "e.g. The Neon Room",
-      onChange: (e) => saveHub('karaokeRoomName', e.target.value.trim(), setRoomName),
+      onChange: (e) => {
+        // DEC11: keep what is typed (a space typed at the end used to be
+        // trimmed at once, so 'Room 2' came out 'Room2' and auto-fill
+        // never matched Room 2). Only the saved copy is trimmed.
+        setRoomName(e.target.value);
+        const v = e.target.value.trim();
+        if (v) localStorage.setItem('karaokeRoomName', v);else
+        localStorage.removeItem('karaokeRoomName');
+      },
       style: { padding: '8px 10px', background: 'rgba(255,255,255,0.06)',
         border: `1px solid ${border}`, borderRadius: 6, color: 'white',
         fontSize: 12, outline: 'none' } })
